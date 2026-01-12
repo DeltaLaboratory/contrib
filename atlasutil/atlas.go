@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-const atlasVersion = "0.36.0"
+const atlasVersion = "1.0.0"
 
 func download(ctx context.Context, atlasPath string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://release.ariga.io/atlas/atlas-%s-%s-v%s", runtime.GOOS, runtime.GOARCH, atlasVersion), nil)
