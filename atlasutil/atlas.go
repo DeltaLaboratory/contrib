@@ -1,8 +1,8 @@
 package atlasutil
 
 import (
+	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-const atlasVersion = "1.0.0"
+const atlasVersion = "1.1.0"
 
 func download(ctx context.Context, atlasPath string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://release.ariga.io/atlas/atlas-%s-%s-v%s", runtime.GOOS, runtime.GOARCH, atlasVersion), nil)
@@ -26,7 +26,7 @@ func download(ctx context.Context, atlasPath string) error {
 		return fmt.Errorf("failed to download atlas: %w", err)
 	}
 	//goland:noinspection GoUnhandledErrorResult
-	defer resp.Body.Close()
+	defer resp.Body.Close() //nolint:errcheck
 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("failed to download atlas: %s", resp.Status)
@@ -36,6 +36,8 @@ func download(ctx context.Context, atlasPath string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create atlas binary: %w", err)
 	}
+	//goland:noinspection GoUnhandledErrorResult
+	defer out.Close() //nolint:errcheck
 
 	if _, err := io.Copy(out, resp.Body); err != nil {
 		return fmt.Errorf("failed to copy atlas binary: %w", err)
@@ -52,7 +54,7 @@ func download(ctx context.Context, atlasPath string) error {
 	return nil
 }
 
-func Migrate(ctx context.Context, uri string, baseline string) error {
+func Migrate(ctx context.Context, uri string, migrationDir string, baseline string) error {
 	cacheDir, err := os.UserCacheDir()
 	if err != nil {
 		return fmt.Errorf("failed to get cache directory: %w", err)
@@ -70,13 +72,6 @@ func Migrate(ctx context.Context, uri string, baseline string) error {
 		}
 	}
 
-	koenv, ok := os.LookupEnv("KO_DATA_PATH")
-	if !ok {
-		koenv = "/kodata"
-	}
-
-	migrationDir := filepath.Join(koenv, "migrations")
-
 	baseCommand := []string{
 		atlasPath,
 		"migrate",
@@ -86,23 +81,15 @@ func Migrate(ctx context.Context, uri string, baseline string) error {
 	}
 
 	// First try without baseline
+	var stderrBuf bytes.Buffer
 	//nolint:gosec // false positive for G204
 	cmd := exec.CommandContext(ctx, baseCommand[0], baseCommand[1:]...)
 	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stderr = io.MultiWriter(os.Stderr, &stderrBuf)
 	err = cmd.Run()
 
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			stderr := string(exitErr.Stderr)
-			// Only retry with baseline if a database is not clean error
-			if !strings.Contains(stderr, "connected database is not clean") {
-				return fmt.Errorf("failed to run atlas migrate: %w", err)
-			}
-		}
-
-		if baseline == "" {
+		if baseline == "" || !strings.Contains(stderrBuf.String(), "connected database is not clean") {
 			return fmt.Errorf("failed to run atlas migrate: %w", err)
 		}
 
