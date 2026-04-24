@@ -7,6 +7,7 @@ import (
 	"fmt"
 	netmail "net/mail"
 	"strings"
+	"sync"
 
 	"git.sr.ht/~rockorager/go-jmap"
 	jmapmail "git.sr.ht/~rockorager/go-jmap/mail"
@@ -35,25 +36,56 @@ type JMAPConfig struct {
 	SaveSent bool
 }
 
+// jmapSender is safe for concurrent use. The accountID/identityID and mailbox
+// IDs are cached from NewJMAP and rotated by reauthenticate when the server
+// returns 401/403; mu serializes writers and lets Send callers snapshot a
+// consistent view for the duration of one request.
 type jmapSender struct {
-	client     *jmap.Client
-	from       Address
+	client   *jmap.Client
+	from     Address
+	saveSent bool
+
+	mu         sync.RWMutex
 	accountID  jmap.ID
+	identityID jmap.ID
 	draftsID   jmap.ID
 	sentID     jmap.ID
+}
+
+type jmapState struct {
+	accountID  jmap.ID
 	identityID jmap.ID
-	saveSent   bool
+	draftsID   jmap.ID
+	sentID     jmap.ID
+}
+
+func (sender *jmapSender) state() jmapState {
+	sender.mu.RLock()
+	defer sender.mu.RUnlock()
+	return jmapState{
+		accountID:  sender.accountID,
+		identityID: sender.identityID,
+		draftsID:   sender.draftsID,
+		sentID:     sender.sentID,
+	}
 }
 
 // NewJMAP authenticates against the JMAP server, resolves the drafts mailbox
-// and the identity matching config.From.Address, and returns a Sender ready to
-// submit messages.
+// (and the sent mailbox when SaveSent is true), and the identity matching
+// config.From.Address. ctx governs the post-Authenticate resolve calls; the
+// library's Authenticate step itself is not ctx-aware (upstream limitation),
+// so HTTP client timeout is the only guard on that leg.
 //
-// When SaveSent is true, the Sent mailbox is also resolved up front; absence
-// of either mailbox is a fatal configuration error. Identity resolution
-// matches the configured From address case-insensitively; no match is an
-// error rather than a silent fallback.
-func NewJMAP(config JMAPConfig) (Sender, error) {
+// The returned Sender is safe for concurrent use and self-recovers from
+// 401/403 by re-authenticating and re-resolving the identity and account.
+// Mailbox resolution is not retried — drafts/sent are considered stable for
+// the Sender's lifetime. Identity deletion or recreation surfaces as a
+// forbiddenFrom SetError from Send and requires a fresh Sender.
+//
+// Identity matching is case-insensitive and IDN-normalized (punycode) on the
+// domain; server-side aliases and wildcard identities (email = "*@domain")
+// are not supported.
+func NewJMAP(ctx context.Context, config JMAPConfig) (Sender, error) {
 	if config.SessionEndpoint == "" {
 		return nil, errors.New("sendmail: JMAPConfig.SessionEndpoint is required")
 	}
@@ -79,21 +111,24 @@ func NewJMAP(config JMAPConfig) (Sender, error) {
 	}
 
 	accountID := client.Session.PrimaryAccounts[jmapmail.URI]
+	if accountID == "" {
+		return nil, errors.New("sendmail: JMAP session has no primary mail account")
+	}
 
-	draftsID, err := resolveMailboxByRole(client, accountID, mailbox.RoleDrafts)
+	draftsID, err := resolveMailboxByRole(ctx, client, accountID, mailbox.RoleDrafts)
 	if err != nil {
 		return nil, fmt.Errorf("sendmail: resolve drafts mailbox: %w", err)
 	}
 
 	var sentID jmap.ID
 	if config.SaveSent {
-		sentID, err = resolveMailboxByRole(client, accountID, mailbox.RoleSent)
+		sentID, err = resolveMailboxByRole(ctx, client, accountID, mailbox.RoleSent)
 		if err != nil {
 			return nil, fmt.Errorf("sendmail: resolve sent mailbox: %w", err)
 		}
 	}
 
-	identityID, err := resolveIdentity(client, accountID, config.From.Address)
+	identityID, err := resolveIdentity(ctx, client, accountID, config.From.Address)
 	if err != nil {
 		return nil, err
 	}
@@ -101,17 +136,20 @@ func NewJMAP(config JMAPConfig) (Sender, error) {
 	return &jmapSender{
 		client:     client,
 		from:       config.From,
+		saveSent:   config.SaveSent,
 		accountID:  accountID,
+		identityID: identityID,
 		draftsID:   draftsID,
 		sentID:     sentID,
-		identityID: identityID,
-		saveSent:   config.SaveSent,
 	}, nil
 }
 
-func resolveMailboxByRole(client *jmap.Client, accountID jmap.ID, role mailbox.Role) (jmap.ID, error) {
-	req := &jmap.Request{}
-	req.Invoke(&mailbox.Get{Account: accountID})
+func resolveMailboxByRole(ctx context.Context, client *jmap.Client, accountID jmap.ID, role mailbox.Role) (jmap.ID, error) {
+	req := &jmap.Request{Context: ctx}
+	req.Invoke(&mailbox.Get{
+		Account:    accountID,
+		Properties: []string{"id", "role"},
+	})
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -133,8 +171,8 @@ func resolveMailboxByRole(client *jmap.Client, accountID jmap.ID, role mailbox.R
 	return "", fmt.Errorf("no mailbox with role %q", role)
 }
 
-func resolveIdentity(client *jmap.Client, accountID jmap.ID, fromAddress string) (jmap.ID, error) {
-	req := &jmap.Request{}
+func resolveIdentity(ctx context.Context, client *jmap.Client, accountID jmap.ID, fromAddress string) (jmap.ID, error) {
+	req := &jmap.Request{Context: ctx}
 	req.Invoke(&identity.Get{Account: accountID})
 
 	resp, err := client.Do(req)
@@ -142,19 +180,80 @@ func resolveIdentity(client *jmap.Client, accountID jmap.ID, fromAddress string)
 		return "", fmt.Errorf("sendmail: get identities: %w", err)
 	}
 
+	wanted := normalizeEmailForMatch(fromAddress)
+
 	for _, inv := range resp.Responses {
 		typed, ok := inv.Args.(*identity.GetResponse)
 		if !ok {
 			continue
 		}
 		for _, id := range typed.List {
-			if strings.EqualFold(id.Email, fromAddress) {
+			if strings.EqualFold(normalizeEmailForMatch(id.Email), wanted) {
 				return id.ID, nil
 			}
 		}
 	}
 
 	return "", fmt.Errorf("sendmail: no JMAP identity matches From address %q", fromAddress)
+}
+
+// normalizeEmailForMatch punycodes the domain portion so IDN addresses compare
+// equally whether the server stored "foo@한국.com" or "foo@xn--3e0b707e.com".
+// Unparseable or punycode-failing domains pass through unchanged so callers
+// can still fall back to a literal EqualFold compare.
+func normalizeEmailForMatch(addr string) string {
+	at := strings.LastIndex(addr, "@")
+	if at < 0 || at+1 >= len(addr) {
+		return addr
+	}
+	host, err := asciiFromHost(addr[at+1:])
+	if err != nil {
+		return addr
+	}
+	return addr[:at+1] + host
+}
+
+// do executes a JMAP request and, on a 401/403 RequestError, re-authenticates
+// the underlying client once and retries. Other errors pass through.
+func (sender *jmapSender) do(ctx context.Context, req *jmap.Request) (*jmap.Response, error) {
+	resp, err := sender.client.Do(req)
+	if err == nil {
+		return resp, nil
+	}
+	var reqErr *jmap.RequestError
+	if !errors.As(err, &reqErr) || (reqErr.Status != 401 && reqErr.Status != 403) {
+		return resp, err
+	}
+	if reauthErr := sender.reauthenticate(ctx); reauthErr != nil {
+		return resp, err
+	}
+	return sender.client.Do(req)
+}
+
+// reauthenticate re-runs JMAP Authenticate and re-resolves the accountID and
+// identityID. Mailbox IDs are assumed stable for the lifetime of the Sender
+// and are not re-resolved.
+func (sender *jmapSender) reauthenticate(ctx context.Context) error {
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+
+	if err := sender.client.Authenticate(); err != nil {
+		return fmt.Errorf("sendmail: re-authenticate JMAP: %w", err)
+	}
+
+	accountID := sender.client.Session.PrimaryAccounts[jmapmail.URI]
+	if accountID == "" {
+		return errors.New("sendmail: JMAP session has no primary mail account after re-authentication")
+	}
+
+	identityID, err := resolveIdentity(ctx, sender.client, accountID, sender.from.Address)
+	if err != nil {
+		return fmt.Errorf("sendmail: re-resolve identity: %w", err)
+	}
+
+	sender.accountID = accountID
+	sender.identityID = identityID
+	return nil
 }
 
 func (sender *jmapSender) Send(ctx context.Context, message Message) error {
@@ -165,28 +264,30 @@ func (sender *jmapSender) Send(ctx context.Context, message Message) error {
 		return err
 	}
 
-	draft, err := sender.buildDraft(ctx, message)
+	state := sender.state()
+
+	draft, err := sender.buildDraft(ctx, state, message)
 	if err != nil {
 		return err
 	}
 
 	req := &jmap.Request{Context: ctx}
 	req.Invoke(&email.Set{
-		Account: sender.accountID,
+		Account: state.accountID,
 		Create:  map[jmap.ID]*email.Email{"draft": draft},
 	})
 
 	submission := &emailsubmission.Set{
-		Account: sender.accountID,
+		Account: state.accountID,
 		Create: map[jmap.ID]*emailsubmission.EmailSubmission{
-			"send": {IdentityID: sender.identityID, EmailID: "#draft"},
+			"send": {IdentityID: state.identityID, EmailID: "#draft"},
 		},
 	}
 	if sender.saveSent {
 		submission.OnSuccessUpdateEmail = map[jmap.ID]jmap.Patch{
 			"#send": {
-				"mailboxIds/" + jmapPtrEscape(string(sender.draftsID)): nil,
-				"mailboxIds/" + jmapPtrEscape(string(sender.sentID)):   true,
+				"mailboxIds/" + jmapPtrEscape(string(state.draftsID)): nil,
+				"mailboxIds/" + jmapPtrEscape(string(state.sentID)):   true,
 				"keywords/$draft": nil,
 				"keywords/$seen":  true,
 			},
@@ -196,7 +297,7 @@ func (sender *jmapSender) Send(ctx context.Context, message Message) error {
 	}
 	req.Invoke(submission)
 
-	resp, err := sender.client.Do(req)
+	resp, err := sender.do(ctx, req)
 	if err != nil {
 		return fmt.Errorf("sendmail: submit via JMAP: %w", err)
 	}
@@ -217,9 +318,9 @@ func (sender *jmapSender) Send(ctx context.Context, message Message) error {
 	return nil
 }
 
-func (sender *jmapSender) buildDraft(ctx context.Context, message Message) (*email.Email, error) {
+func (sender *jmapSender) buildDraft(ctx context.Context, state jmapState, message Message) (*email.Email, error) {
 	draft := &email.Email{
-		MailboxIDs: map[jmap.ID]bool{sender.draftsID: true},
+		MailboxIDs: map[jmap.ID]bool{state.draftsID: true},
 		Keywords:   map[string]bool{"$draft": true},
 		From: []*jmapmail.Address{
 			{Name: sender.from.Name, Email: sender.from.Address},
@@ -266,7 +367,7 @@ func (sender *jmapSender) buildDraft(ctx context.Context, message Message) (*ema
 	}
 
 	for _, attachment := range message.Attachments {
-		part, err := sender.uploadAttachment(ctx, attachment)
+		part, err := sender.uploadAttachment(ctx, state.accountID, attachment)
 		if err != nil {
 			return nil, err
 		}
@@ -276,8 +377,8 @@ func (sender *jmapSender) buildDraft(ctx context.Context, message Message) (*ema
 	return draft, nil
 }
 
-func (sender *jmapSender) uploadAttachment(ctx context.Context, attachment Attachment) (*email.BodyPart, error) {
-	resp, err := sender.client.UploadWithContext(ctx, sender.accountID, bytes.NewReader(attachment.Content))
+func (sender *jmapSender) uploadAttachment(ctx context.Context, accountID jmap.ID, attachment Attachment) (*email.BodyPart, error) {
+	resp, err := sender.client.UploadWithContext(ctx, accountID, bytes.NewReader(attachment.Content))
 	if err != nil {
 		return nil, fmt.Errorf("sendmail: upload attachment %q: %w", attachment.Filename, err)
 	}
